@@ -158,9 +158,13 @@ pub fn run(path: Option<&Path>, cli: &crate::Cli) -> Result<ReviewExitCode> {
                 }
             }
 
-            // Transitive callers (beyond the direct set) — annotated as transitive
+            // Transitive callers (beyond the direct set) — annotated as transitive.
+            // For each transitive caller, prefer the call-site line from the Calls
+            // edge to the next hop in the chain (a direct dep or closer transitive).
             let direct_set: std::collections::HashSet<_> =
                 change.direct_dependents.iter().copied().collect();
+            let transitive_set: std::collections::HashSet<_> =
+                change.transitive_dependents.iter().copied().collect();
             for &t_id in &change.transitive_dependents {
                 if direct_set.contains(&t_id) {
                     continue; // already listed above
@@ -170,10 +174,31 @@ pub fn run(path: Option<&Path>, cli: &crate::Cli) -> Result<ReviewExitCode> {
                         .file_path()
                         .strip_prefix(&repo_path)
                         .unwrap_or(t_node.file_path());
+
+                    // Find the call-site line from the edge to the next hop in
+                    // the chain (any Calls edge to a node closer to the changed symbol).
+                    let call_line = analysis
+                        .new_graph()
+                        .edges_from(t_id)
+                        .filter(|(target, e)| {
+                            e.kind() == &revet_core::EdgeKind::Calls
+                                && *target != t_id
+                                && (direct_set.contains(target) || transitive_set.contains(target))
+                        })
+                        .find_map(|(_, e)| {
+                            if let Some(revet_core::EdgeMetadata::Call { line, .. }) = e.metadata()
+                            {
+                                Some(*line)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| t_node.line()); // fall back to definition line
+
                     callers.push(format!(
                         "{} (transitive)",
-                        if t_node.line() > 0 {
-                            format!("{}:{}", rel.display(), t_node.line())
+                        if call_line > 0 {
+                            format!("{}:{}", rel.display(), call_line)
                         } else {
                             rel.display().to_string()
                         }
@@ -208,13 +233,10 @@ pub fn run(path: Option<&Path>, cli: &crate::Cli) -> Result<ReviewExitCode> {
 
         // ── 4b. Diff-scoped dead code (rvt-59) ───────────────────
         if config.modules.dead_code {
-            // Symbols added in this diff that have zero callers in the full repo
-            let new_node_names: std::collections::HashSet<(&str, &std::path::Path)> = analysis
-                .new_graph()
-                .nodes()
-                .map(|(_, n)| (n.name(), n.file_path().as_path()))
-                .collect();
+            // Shared counter for DEAD-NNN ids across rvt-59 and rvt-60 findings.
+            let mut dead_count = 0usize;
 
+            // Symbols added in this diff that have zero callers in the full repo.
             for (node_id, node) in analysis.new_graph().nodes() {
                 if !matches!(
                     node.kind(),
@@ -254,8 +276,9 @@ pub fn run(path: Option<&Path>, cli: &crate::Cli) -> Result<ReviewExitCode> {
                 } else {
                     Severity::Info
                 };
+                dead_count += 1;
                 findings.push(Finding {
-                    id: String::new(),
+                    id: format!("DEAD-{:03}", dead_count),
                     severity,
                     message: format!(
                         "`{}` added in this diff but has no callers in the codebase",
@@ -269,10 +292,11 @@ pub fn run(path: Option<&Path>, cli: &crate::Cli) -> Result<ReviewExitCode> {
                     ..Default::default()
                 });
             }
-            let _ = new_node_names; // suppress unused warning
 
             // ── 4c. Deletion orphan check (rvt-60) ────────────────
-            for (_, old_node) in analysis.old_graph().nodes() {
+            // For each symbol deleted in this diff, check whether the deletion
+            // makes any of its callees unreachable (zero callers left in new graph).
+            for (old_node_id, old_node) in analysis.old_graph().nodes() {
                 if !matches!(
                     old_node.kind(),
                     revet_core::NodeKind::Function
@@ -294,86 +318,79 @@ pub fn run(path: Option<&Path>, cli: &crate::Cli) -> Result<ReviewExitCode> {
                     continue;
                 }
 
-                // Find what this deleted node was calling/referencing in the old graph
-                // If the deletion removes the only reference to another symbol S,
-                // emit a dead-code finding on S in the new graph.
-                for (old_caller_id, _) in analysis.old_graph().nodes() {
-                    if analysis.old_graph().node(old_caller_id).map(|n| n.name())
-                        != Some(old_node.name())
-                    {
+                // Walk outgoing Calls/References edges of the deleted node in the
+                // old graph. If a callee S is still present in the new graph but
+                // now has zero incoming Calls/References edges, flag it as orphaned.
+                for (target_id, edge) in analysis.old_graph().edges_from(old_node_id) {
+                    if !matches!(
+                        edge.kind(),
+                        revet_core::EdgeKind::Calls | revet_core::EdgeKind::References
+                    ) {
                         continue;
                     }
-                    for (target_id, edge) in analysis.old_graph().edges_from(old_caller_id) {
-                        if !matches!(
-                            edge.kind(),
-                            revet_core::EdgeKind::Calls | revet_core::EdgeKind::References
-                        ) {
-                            continue;
-                        }
-                        let target_node = match analysis.old_graph().node(target_id) {
-                            Some(n) => n,
-                            None => continue,
-                        };
-                        if diff_is_test_file(target_node.file_path()) {
-                            continue;
-                        }
-                        // Find the same target in the new graph
-                        let new_target = analysis.new_graph().nodes().find(|(_, nn)| {
-                            nn.name() == target_node.name()
-                                && nn.file_path() == target_node.file_path()
-                                && nn.kind() == target_node.kind()
-                        });
-                        let (new_target_id, new_target_node) = match new_target {
-                            Some(t) => t,
-                            None => continue, // also deleted
-                        };
-                        // Check if now has zero callers in new graph
-                        let still_has_callers = analysis
-                            .new_graph()
-                            .edges_to(new_target_id)
-                            .iter()
-                            .any(|(_, e)| {
-                                matches!(
-                                    e.kind(),
-                                    revet_core::EdgeKind::Calls | revet_core::EdgeKind::References
-                                )
-                            });
-                        if still_has_callers {
-                            continue;
-                        }
-                        if diff_dead_is_entry_point(new_target_node.name()) {
-                            continue;
-                        }
-                        let severity = if new_target_node.is_public() {
-                            Severity::Warning
-                        } else {
-                            Severity::Info
-                        };
-                        let rel = new_target_node
-                            .file_path()
-                            .strip_prefix(&repo_path)
-                            .unwrap_or(new_target_node.file_path());
-                        findings.push(Finding {
-                            id: String::new(),
-                            severity,
-                            message: format!(
-                                "`{}` is now unreachable — its only caller `{}` was removed in this diff",
-                                new_target_node.name(),
-                                old_node.name()
-                            ),
-                            file: new_target_node.file_path().clone(),
-                            line: new_target_node.line(),
-                            affected_dependents: 0,
-                            suggestion: Some(format!(
-                                "Remove `{}` or add a new call site at {}",
-                                new_target_node.name(),
-                                rel.display()
-                            )),
-                            fix_kind: None,
-                            ..Default::default()
-                        });
+                    let target_node = match analysis.old_graph().node(target_id) {
+                        Some(n) => n,
+                        None => continue,
+                    };
+                    if diff_is_test_file(target_node.file_path()) {
+                        continue;
                     }
-                    break; // matched the deleted node — no need to continue
+                    // Find the same target in the new graph
+                    let new_target = analysis.new_graph().nodes().find(|(_, nn)| {
+                        nn.name() == target_node.name()
+                            && nn.file_path() == target_node.file_path()
+                            && nn.kind() == target_node.kind()
+                    });
+                    let (new_target_id, new_target_node) = match new_target {
+                        Some(t) => t,
+                        None => continue, // also deleted
+                    };
+                    // Check if now has zero callers in new graph
+                    let still_has_callers = analysis
+                        .new_graph()
+                        .edges_to(new_target_id)
+                        .iter()
+                        .any(|(_, e)| {
+                            matches!(
+                                e.kind(),
+                                revet_core::EdgeKind::Calls | revet_core::EdgeKind::References
+                            )
+                        });
+                    if still_has_callers {
+                        continue;
+                    }
+                    if diff_dead_is_entry_point(new_target_node.name()) {
+                        continue;
+                    }
+                    let severity = if new_target_node.is_public() {
+                        Severity::Warning
+                    } else {
+                        Severity::Info
+                    };
+                    let rel = new_target_node
+                        .file_path()
+                        .strip_prefix(&repo_path)
+                        .unwrap_or(new_target_node.file_path());
+                    dead_count += 1;
+                    findings.push(Finding {
+                        id: format!("DEAD-{:03}", dead_count),
+                        severity,
+                        message: format!(
+                            "`{}` is now unreachable — its only caller `{}` was removed in this diff",
+                            new_target_node.name(),
+                            old_node.name()
+                        ),
+                        file: new_target_node.file_path().clone(),
+                        line: new_target_node.line(),
+                        affected_dependents: 0,
+                        suggestion: Some(format!(
+                            "Remove `{}` or add a new call site at {}",
+                            new_target_node.name(),
+                            rel.display()
+                        )),
+                        fix_kind: None,
+                        ..Default::default()
+                    });
                 }
             }
         }
