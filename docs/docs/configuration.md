@@ -35,6 +35,7 @@ magic_numbers        = false  # unnamed numeric literals (magic numbers)
 test_coverage        = false  # public symbols with no test file mention
 duplication          = false  # copy-paste code blocks across files
 duplication_min_lines = 6    # minimum block size to flag (default: 6, min: 3)
+call_graph_depth     = 3     # transitive caller depth for impact analysis (default: 3)
 
 # Quality gate — fail the run if finding counts exceed limits
 [gate]

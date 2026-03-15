@@ -285,13 +285,25 @@ fn finding_block(f: &Finding, repo_path: &Path) -> String {
         }
     }
 
-    // Render caller locations as cyan arrow lines
-    for caller in &f.callers {
+    // Render caller locations with header and 10-item cap
+    if !f.callers.is_empty() {
+        let total = f.callers.len();
+        let cap = total.min(10);
         lines.push(format!(
             "  {}  {}",
             pipe,
-            format!("\u{2192} {}", caller).cyan()
+            format!("\u{21b3} callers ({}):", total).dimmed()
         ));
+        for caller in f.callers.iter().take(cap) {
+            lines.push(format!("  {}    {}", pipe, caller.cyan()));
+        }
+        if total > 10 {
+            lines.push(format!(
+                "  {}    {}",
+                pipe,
+                format!("... and {} more", total - 10).dimmed()
+            ));
+        }
     }
 
     if let Some(s) = &f.suggestion {

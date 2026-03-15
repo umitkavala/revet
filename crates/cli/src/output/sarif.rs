@@ -60,11 +60,21 @@ pub struct SarifResult {
     pub level: String,
     pub message: SarifMessage,
     pub locations: Vec<SarifLocation>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub related_locations: Vec<SarifRelatedLocation>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SarifLocation {
+    pub physical_location: SarifPhysicalLocation,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SarifRelatedLocation {
+    pub id: usize,
+    pub message: SarifMessage,
     pub physical_location: SarifPhysicalLocation,
 }
 
@@ -132,6 +142,32 @@ fn extract_prefix(id: &str) -> &str {
     id.split('-').next().unwrap_or(id)
 }
 
+/// Parse a caller string like `"src/foo.rs:42"` or `"src/foo.rs:42 (transitive)"`
+/// into `(uri, line)`. Returns `None` if the string can't be parsed.
+fn parse_caller(caller: &str, repo_path: &Path) -> Option<(String, usize)> {
+    // Strip optional trailing annotation like " (transitive)"
+    let clean = if let Some(pos) = caller.find(" (") {
+        &caller[..pos]
+    } else {
+        caller
+    };
+    let (path_part, line_part) = clean.rsplit_once(':')?;
+    let line: usize = line_part.parse().ok()?;
+    let path = Path::new(path_part);
+    // If the path is already relative, use it as-is; otherwise strip the repo prefix.
+    let rel = if path.is_absolute() {
+        path.strip_prefix(repo_path).unwrap_or(path)
+    } else {
+        path
+    };
+    let uri = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+    Some((uri, line))
+}
+
 fn relative_uri(file: &Path, repo_path: &Path) -> String {
     let rel = file.strip_prefix(repo_path).unwrap_or(file);
     rel.components()
@@ -175,6 +211,33 @@ pub fn build_sarif_log(findings: &[Finding], repo_path: &Path) -> SarifLog {
             let prefix = extract_prefix(&f.id);
             let rule_index = prefix_index.get(prefix).copied().unwrap_or(0);
 
+            let related_locations: Vec<SarifRelatedLocation> = f
+                .callers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, caller)| {
+                    let (uri, line) = parse_caller(caller, repo_path)?;
+                    let label = if caller.contains("(transitive)") {
+                        format!("transitive caller: {}", caller)
+                    } else {
+                        format!("caller: {}", caller)
+                    };
+                    Some(SarifRelatedLocation {
+                        id: i + 1,
+                        message: SarifMessage { text: label },
+                        physical_location: SarifPhysicalLocation {
+                            artifact_location: SarifArtifactLocation {
+                                uri,
+                                uri_base_id: "%SRCROOT%".to_string(),
+                            },
+                            region: SarifRegion {
+                                start_line: line.max(1),
+                            },
+                        },
+                    })
+                })
+                .collect();
+
             SarifResult {
                 rule_id: prefix.to_string(),
                 rule_index,
@@ -193,6 +256,7 @@ pub fn build_sarif_log(findings: &[Finding], repo_path: &Path) -> SarifLog {
                         },
                     },
                 }],
+                related_locations,
             }
         })
         .collect();
