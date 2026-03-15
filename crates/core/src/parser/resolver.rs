@@ -117,8 +117,18 @@ impl<'a> CrossFileResolver<'a> {
                 continue;
             };
 
-            let key = (target_path, call.callee_name.clone());
-            if let Some(&callee_id) = symbol_index.get(&key) {
+            let key = (target_path.clone(), call.callee_name.clone());
+            // For class-qualified names like "Utils.helper" (Java/C#/PHP), the
+            // symbol_index uses the fully-qualified name. For Python-style modules,
+            // callee_name may be "module.func" but the symbol is just "func" —
+            // fall back to the last dotted segment when the first lookup misses.
+            let callee_id = symbol_index.get(&key).copied().or_else(|| {
+                let simple = call.callee_name.rsplit('.').next()?;
+                symbol_index
+                    .get(&(target_path, simple.to_string()))
+                    .copied()
+            });
+            if let Some(callee_id) = callee_id {
                 edges_to_add.push((
                     call.caller_node_id,
                     callee_id,

@@ -526,6 +526,129 @@ fn test_typescript_named_import_call_creates_calls_edge() {
     assert!(callee.file_path().ends_with("utils.ts"));
 }
 
+/// Java: `import Utils; Utils.helper()` — cross-file Calls edge via import declaration.
+#[test]
+fn test_java_import_call_creates_calls_edge() {
+    let dir = TempDir::new().unwrap();
+    let utils = write(
+        &dir,
+        "Utils.java",
+        "public class Utils {\n    public static void helper() {}\n}\n",
+    );
+    let main = write(
+        &dir,
+        "Main.java",
+        "import Utils;\npublic class Main {\n    public void run() {\n        Utils.helper();\n    }\n}\n",
+    );
+
+    let dispatcher = ParserDispatcher::new();
+    let (graph, errors) = dispatcher.parse_files_parallel(&[utils, main], dir.path().to_path_buf());
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+
+    let run_id = graph
+        .nodes()
+        .find(|(_, n)| n.name() == "Main.run" && matches!(n.kind(), NodeKind::Function))
+        .map(|(id, _)| id)
+        .expect("expected `Main.run` function node");
+
+    let calls_targets: Vec<_> = graph
+        .edges_from(run_id)
+        .filter(|(_, e)| matches!(e.kind(), EdgeKind::Calls))
+        .map(|(target, _)| target)
+        .collect();
+
+    assert!(
+        !calls_targets.is_empty(),
+        "expected a Calls edge from `Main.run` to `Utils.helper` across Java files"
+    );
+
+    let callee = graph.node(calls_targets[0]).unwrap();
+    assert_eq!(callee.name(), "Utils.helper");
+    assert!(callee.file_path().ends_with("Utils.java"));
+}
+
+/// C#: `using Utils; Utils.Helper()` — cross-file Calls edge via using directive.
+#[test]
+fn test_csharp_using_call_creates_calls_edge() {
+    let dir = TempDir::new().unwrap();
+    let utils = write(
+        &dir,
+        "Utils.cs",
+        "public class Utils {\n    public static void Helper() {}\n}\n",
+    );
+    let main = write(
+        &dir,
+        "Main.cs",
+        "using Utils;\npublic class Main {\n    public void Run() {\n        Utils.Helper();\n    }\n}\n",
+    );
+
+    let dispatcher = ParserDispatcher::new();
+    let (graph, errors) = dispatcher.parse_files_parallel(&[utils, main], dir.path().to_path_buf());
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+
+    let run_id = graph
+        .nodes()
+        .find(|(_, n)| n.name() == "Main.Run" && matches!(n.kind(), NodeKind::Function))
+        .map(|(id, _)| id)
+        .expect("expected `Main.Run` function node");
+
+    let calls_targets: Vec<_> = graph
+        .edges_from(run_id)
+        .filter(|(_, e)| matches!(e.kind(), EdgeKind::Calls))
+        .map(|(target, _)| target)
+        .collect();
+
+    assert!(
+        !calls_targets.is_empty(),
+        "expected a Calls edge from `Main.Run` to `Utils.Helper` across C# files"
+    );
+
+    let callee = graph.node(calls_targets[0]).unwrap();
+    assert_eq!(callee.name(), "Utils.Helper");
+    assert!(callee.file_path().ends_with("Utils.cs"));
+}
+
+/// PHP: `use Utils; Utils::helper()` — cross-file Calls edge via use declaration.
+#[test]
+fn test_php_use_call_creates_calls_edge() {
+    let dir = TempDir::new().unwrap();
+    let utils = write(
+        &dir,
+        "Utils.php",
+        "<?php\nclass Utils {\n    public static function helper() {}\n}\n",
+    );
+    let main = write(
+        &dir,
+        "Main.php",
+        "<?php\nuse Utils;\nfunction run() {\n    Utils::helper();\n}\n",
+    );
+
+    let dispatcher = ParserDispatcher::new();
+    let (graph, errors) = dispatcher.parse_files_parallel(&[utils, main], dir.path().to_path_buf());
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+
+    let run_id = graph
+        .nodes()
+        .find(|(_, n)| n.name() == "run" && matches!(n.kind(), NodeKind::Function))
+        .map(|(id, _)| id)
+        .expect("expected `run` function node");
+
+    let calls_targets: Vec<_> = graph
+        .edges_from(run_id)
+        .filter(|(_, e)| matches!(e.kind(), EdgeKind::Calls))
+        .map(|(target, _)| target)
+        .collect();
+
+    assert!(
+        !calls_targets.is_empty(),
+        "expected a Calls edge from `run` to `Utils.helper` across PHP files"
+    );
+
+    let callee = graph.node(calls_targets[0]).unwrap();
+    assert_eq!(callee.name(), "Utils.helper");
+    assert!(callee.file_path().ends_with("Utils.php"));
+}
+
 /// Rust: `use utils::helper; helper()` — cross-file Calls edge via use declaration.
 #[test]
 fn test_rust_use_import_call_creates_calls_edge() {
@@ -547,18 +670,26 @@ fn test_rust_use_import_call_creates_calls_edge() {
         .map(|(id, _)| id)
         .expect("expected `run` function node");
 
-    let calls_targets: Vec<_> = graph
+    let calls_edges: Vec<_> = graph
         .edges_from(run_id)
         .filter(|(_, e)| matches!(e.kind(), EdgeKind::Calls))
-        .map(|(target, _)| target)
         .collect();
 
     assert!(
-        !calls_targets.is_empty(),
+        !calls_edges.is_empty(),
         "expected a Calls edge from `run` to `helper` across Rust files"
     );
 
-    let callee = graph.node(calls_targets[0]).unwrap();
+    let (callee_id, edge) = calls_edges[0];
+    let callee = graph.node(callee_id).unwrap();
     assert_eq!(callee.name(), "helper");
     assert!(callee.file_path().ends_with("utils.rs"));
+
+    // Verify call-site line number (line 4: `    helper();`)
+    if let Some(EdgeMetadata::Call { line, is_direct }) = edge.metadata() {
+        assert_eq!(*line, 4, "call-site line should be 4");
+        assert!(is_direct, "should be a direct call");
+    } else {
+        panic!("expected EdgeMetadata::Call on the Calls edge");
+    }
 }

@@ -514,14 +514,18 @@ pub(super) fn resolve_import_call(
         return Some((module.clone(), callee_full.to_string()));
     }
 
-    // Dotted call: `module.func()` or `obj.method()`
+    // Dotted call: `module.func()` or `ClassName.method()`
     if let Some(dot_pos) = callee_full.find('.') {
         let prefix = &callee_full[..dot_pos];
         let method = &callee_full[dot_pos + 1..];
         // Skip deeply-nested paths like `a.b.c()`
         if !method.contains('.') {
             if let Some(module) = imports_map.get(prefix) {
-                return Some((module.clone(), method.to_string()));
+                // Return the full callee_full so that class-qualified names
+                // (e.g. "Utils.helper" in Java/C#/PHP) are preserved for the
+                // symbol_index lookup. The resolver will also try the plain
+                // method name as a fallback for Python-style modules.
+                return Some((module.clone(), callee_full.to_string()));
             }
         }
     }
