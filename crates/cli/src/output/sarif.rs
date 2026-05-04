@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use revet_core::{Finding, ReviewSummary, Severity, SuppressedFinding};
+use revet_core::{BlastRadiusSummary, Finding, ReviewSummary, Severity, SuppressedFinding};
 
 use super::OutputFormatter;
 
@@ -28,6 +28,17 @@ pub struct SarifLog {
 pub struct SarifRun {
     pub tool: SarifTool,
     pub results: Vec<SarifResult>,
+    /// Extension property bag — carries blastRadius when available.
+    /// Omitted when absent so existing SARIF consumers see no change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties: Option<SarifRunProperties>,
+}
+
+/// `run.properties` extension bag for revet-specific metadata.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SarifRunProperties {
+    pub blast_radius: BlastRadiusSummary,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -178,7 +189,11 @@ fn relative_uri(file: &Path, repo_path: &Path) -> String {
 
 // ── Public builder (kept for tests) ──────────────────────────────────────────
 
-pub fn build_sarif_log(findings: &[Finding], repo_path: &Path) -> SarifLog {
+pub fn build_sarif_log(
+    findings: &[Finding],
+    repo_path: &Path,
+    blast_radius: Option<&BlastRadiusSummary>,
+) -> SarifLog {
     // Collect unique rule prefixes in stable order
     let mut prefix_set: BTreeMap<String, &'static str> = BTreeMap::new();
     for f in findings {
@@ -261,6 +276,10 @@ pub fn build_sarif_log(findings: &[Finding], repo_path: &Path) -> SarifLog {
         })
         .collect();
 
+    let properties = blast_radius.map(|br| SarifRunProperties {
+        blast_radius: br.clone(),
+    });
+
     SarifLog {
         schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json".to_string(),
         version: "2.1.0".to_string(),
@@ -274,6 +293,7 @@ pub fn build_sarif_log(findings: &[Finding], repo_path: &Path) -> SarifLog {
                 },
             },
             results,
+            properties,
         }],
     }
 }
@@ -283,6 +303,7 @@ pub fn build_sarif_log(findings: &[Finding], repo_path: &Path) -> SarifLog {
 pub struct SarifFormatter {
     findings: Vec<Finding>,
     repo_path: PathBuf,
+    blast_radius: Option<BlastRadiusSummary>,
 }
 
 impl SarifFormatter {
@@ -290,11 +311,16 @@ impl SarifFormatter {
         Self {
             findings: Vec::new(),
             repo_path,
+            blast_radius: None,
         }
     }
 }
 
 impl OutputFormatter for SarifFormatter {
+    fn write_blast_radius(&mut self, summary: &BlastRadiusSummary) {
+        self.blast_radius = Some(summary.clone());
+    }
+
     fn write_finding(&mut self, finding: &Finding, _repo_path: &Path) {
         self.findings.push(finding.clone());
     }
@@ -314,7 +340,7 @@ impl OutputFormatter for SarifFormatter {
     }
 
     fn finalize(&mut self) {
-        let log = build_sarif_log(&self.findings, &self.repo_path);
+        let log = build_sarif_log(&self.findings, &self.repo_path, self.blast_radius.as_ref());
         match serde_json::to_string_pretty(&log) {
             Ok(json) => println!("{}", json),
             Err(e) => eprintln!("Failed to serialize SARIF: {}", e),

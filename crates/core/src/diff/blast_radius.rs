@@ -4,7 +4,7 @@ use crate::diff::impact::ImpactReport;
 use crate::graph::CodeGraph;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Risk level for a PR based on how many callers are affected and whether
 /// changes cross module/package boundaries.
@@ -30,12 +30,19 @@ impl std::fmt::Display for RiskLevel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlastRadiusSummary {
     /// Number of symbols directly modified in the diff
+    #[serde(rename = "directly_modified_symbols")]
     pub directly_modified: usize,
     /// Number of unique transitive call-site nodes affected across all changed symbols
+    #[serde(rename = "transitively_affected_call_sites")]
     pub transitively_affected: usize,
-    /// How many affected nodes live in a different top-level module than their changed symbol
+    /// Number of unique files containing affected call sites
+    pub affected_files: usize,
+    /// True if any affected call site lives in a different module than its changed symbol
+    pub crosses_module_boundary: bool,
+    /// How many changed symbols have at least one cross-module affected call site
     pub cross_module_crossings: usize,
     /// Overall risk classification
+    #[serde(rename = "risk_score")]
     pub risk: RiskLevel,
 }
 
@@ -55,6 +62,15 @@ impl BlastRadiusSummary {
             }
         }
         let transitively_affected = all_affected.len();
+
+        // Count unique files containing affected call sites
+        let mut affected_file_set: HashSet<PathBuf> = HashSet::new();
+        for &id in &all_affected {
+            if let Some(node) = graph.node(id) {
+                affected_file_set.insert(node.file_path().to_path_buf());
+            }
+        }
+        let affected_files = affected_file_set.len();
 
         // Detect cross-module crossings: an affected node is cross-module if its
         // top-level path component differs from the changed symbol's component.
@@ -82,11 +98,14 @@ impl BlastRadiusSummary {
             }
         }
 
+        let crosses_module_boundary = cross_module_crossings > 0;
         let risk = score_risk(transitively_affected, cross_module_crossings);
 
         Self {
             directly_modified,
             transitively_affected,
+            affected_files,
+            crosses_module_boundary,
             cross_module_crossings,
             risk,
         }
@@ -104,14 +123,13 @@ fn top_level_component(abs_path: &Path, repo_root: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Compute risk level from counts.
+/// Compute risk level from affected call-site count and cross-module crossings.
 ///
-/// Thresholds:
-/// - LOW:    ≤ 5 affected AND zero cross-module crossings
-/// - HIGH:   > 20 affected with any cross-module, OR > 50 affected regardless
-/// - MEDIUM: everything else
+/// - LOW:    ≤ 5 affected call sites AND no module boundary crossed
+/// - MEDIUM: 6–20 affected call sites, OR module boundary crossed with ≤ 20 sites
+/// - HIGH:   > 20 affected call sites
 fn score_risk(affected: usize, cross_module: usize) -> RiskLevel {
-    if affected > 50 || (affected > 20 && cross_module > 0) {
+    if affected > 20 {
         RiskLevel::High
     } else if affected > 5 || cross_module > 0 {
         RiskLevel::Medium

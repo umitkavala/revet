@@ -46,40 +46,59 @@ impl OutputFormatter for TerminalFormatter {
         if summary.directly_modified == 0 {
             return;
         }
-        let line = "\u{2500}".repeat(60);
-        println!("  {}", "PR Blast Radius".bold());
-        println!("  {}", line.dimmed());
+
+        // Box layout (all measurements in visible characters, ignoring ANSI codes):
+        //   2-space indent + ┌ + 44 inner chars + ┐ = 48 chars total per line
+        //   Content rows:    2-space indent + │ + space + 43 content chars + │
+        let inner = 44usize; // chars between box corners
+        let content_width = inner - 1; // 43: room after leading space, before closing │
+
+        let title = "\u{2500} Blast Radius "; // "─ Blast Radius " is 15 chars
+        let fill = "\u{2500}".repeat(inner - title.len());
+        println!();
+        println!("  \u{250c}{}{}\u{2510}", title, fill); // ┌─ Blast Radius ──...──┐
+
+        // Risk row — value is colored, so manually compute padding to avoid ANSI
+        // escape codes inflating the apparent width.
+        let (risk_display, risk_visible_len) = match summary.risk {
+            RiskLevel::Low => ("LOW".green().bold().to_string(), 3usize),
+            RiskLevel::Medium => ("MEDIUM".yellow().bold().to_string(), 6usize),
+            RiskLevel::High => ("HIGH".red().bold().to_string(), 4usize),
+        };
+        let risk_label = "Risk: ";
+        let risk_padding = " ".repeat(content_width - risk_label.len() - risk_visible_len);
         println!(
-            "  {:<32} {}",
-            "Directly modified symbols:".dimmed(),
-            summary.directly_modified
-        );
-        let cross = if summary.cross_module_crossings > 0 {
-            format!(
-                "  (across {} module {})",
-                summary.cross_module_crossings,
-                if summary.cross_module_crossings == 1 {
-                    "boundary"
+            "  \u{2502} {}{}{}\u{2502}",
+            risk_label, risk_display, risk_padding
+        ); // │ Risk: MEDIUM...│
+
+        // Data rows — plain strings, safe to use format width.
+        let rows: &[(&str, String)] = &[
+            (
+                "Modified symbols:",
+                summary.directly_modified.to_string(),
+            ),
+            (
+                "Affected call sites:",
+                summary.transitively_affected.to_string(),
+            ),
+            ("Affected files:", summary.affected_files.to_string()),
+            (
+                "Crosses module boundary:",
+                if summary.crosses_module_boundary {
+                    "yes".to_string()
                 } else {
-                    "boundaries"
-                }
-            )
-        } else {
-            String::new()
-        };
-        println!(
-            "  {:<32} {}{}",
-            "Transitively affected callers:".dimmed(),
-            summary.transitively_affected,
-            cross.dimmed()
-        );
-        let risk_str = match summary.risk {
-            RiskLevel::Low => "LOW".green().bold().to_string(),
-            RiskLevel::Medium => "MEDIUM".yellow().bold().to_string(),
-            RiskLevel::High => "HIGH".red().bold().to_string(),
-        };
-        println!("  {:<32} {}", "Risk:".dimmed(), risk_str);
-        println!("  {}", line.dimmed());
+                    "no".to_string()
+                },
+            ),
+        ];
+        for (label, val) in rows {
+            let content = format!("{:<26}{}", label, val);
+            // Pad `content` to exactly content_width chars before the closing │.
+            println!("  \u{2502} {:width$}\u{2502}", content, width = content_width);
+        }
+
+        println!("  \u{2514}{}\u{2518}", "\u{2500}".repeat(inner)); // └────────────────┘
         println!();
     }
 
